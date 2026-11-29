@@ -1,0 +1,25 @@
+{
+  "run_id": "exp-example-seed42",
+  "command": ["python", "-u", "run_pipeline.py", "--seed", "42"],
+  "cwd": ".",
+  "log_file": "./logs/exp-example-seed42.log",
+  "watch_paths": ["./outputs/exp-example-seed42"],
+  "done_files": ["./outputs/exp-example-seed42/PIPELINE_DONE.json"],
+  "error_files": ["./outputs/exp-example-seed42/*STOP_RECEIPT.json"],
+  "poll_seconds": 30,
+  "stall_minutes": 30,
+  "stall_grace_minutes": 10,
+  "gpu_idle_minutes": 20,
+  "gpu_util_threshold": 5,
+  "wake_on_success": true,
+  "wake_on_error_pattern": true,
+  "stop_on_alert": false,
+  "max_wakes": 3,
+  "cooldown_seconds": 1800,
+  "webhook_retry_minutes": 60,
+  "profile": "default",
+  "metadata": {
+    "stage": "train_and_eval",
+    "seed": 42
+  }
+}
