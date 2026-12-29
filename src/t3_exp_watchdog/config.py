@@ -79,6 +79,8 @@ class WatchConfig:
     # Optional local fallback hook command (argv list; receives event JSON on stdin)
     on_event_cmd: list[str] | None = None
     # State & metadata (no secrets!)
+    isolation: str = "auto"  # "auto", "systemd", "none"
+    launch_id: str | None = None
     state_file: str | None = None
     credentials_file: str | None = None
     profile: str = "default"
@@ -123,6 +125,8 @@ class WatchConfig:
             "log_tail_lines": self.log_tail_lines,
             "max_log_tail_chars": self.max_log_tail_chars,
             "on_event_cmd": self.on_event_cmd,
+            "isolation": self.isolation,
+            "launch_id": self.launch_id,
             "state_file": str(self.resolved_state_file()),
             "credentials_file": self.credentials_file,
             "profile": self.profile,
@@ -188,6 +192,8 @@ class WatchConfig:
                 if data.get("on_event_cmd")
                 else None
             ),
+            isolation=str(data.get("isolation", "auto")),
+            launch_id=str(data["launch_id"]) if data.get("launch_id") else None,
             state_file=str(data["state_file"]) if data.get("state_file") else None,
             credentials_file=(
                 str(data["credentials_file"]) if data.get("credentials_file") else None

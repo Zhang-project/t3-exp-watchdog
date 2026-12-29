@@ -134,6 +134,7 @@ class TestE2ECli(unittest.TestCase):
                 self.assertEqual(start_res.returncode, 0, f"stdout={start_res.stdout}\nstderr={start_res.stderr}")
                 receipt = json.loads(start_res.stdout)
                 self.assertTrue(receipt["ok"])
+                self.assertIn(receipt["isolation_mode"], ("windows_detached", "systemd_user_scope", "setsid"))
 
                 events = catcher.wait_for_events(1, timeout=10.0)
                 self.assertGreaterEqual(len(events), 1)
@@ -313,6 +314,42 @@ class TestE2ECli(unittest.TestCase):
                 self.assertEqual(events[1]["event_type"], "error_file")
                 self.assertTrue(all(catcher.signature_ok))
                 _wait_pid_exit(wd_pid)
+
+    def test_unexpected_external_signal_sends_watchdog_terminated_alert(self) -> None:
+        from t3_exp_watchdog.config import WatchConfig, WebhookCredentials
+        from t3_exp_watchdog.monitor import ExperimentWatchdog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            secret = "e2e-ext-sig-secret-04"
+            state_file = tmp_path / "ext_sig.state.json"
+
+            with _WebhookCatcher(secret) as catcher:
+                cfg = WatchConfig(
+                    run_id="ext-sig-run",
+                    state_file=str(state_file),
+                    poll_seconds=0.05,
+                    stall_minutes=None,
+                )
+                creds = WebhookCredentials(url=catcher.url, secret=secret)
+                wd = ExperimentWatchdog(cfg, creds)
+
+                def _simulate_external_sigterm() -> None:
+                    time.sleep(0.15)
+                    wd._stop_signal = 15
+                    wd.stop_requested = True
+
+                t = threading.Thread(target=_simulate_external_sigterm, daemon=True)
+                t.start()
+                final_state = wd.run()
+                t.join(timeout=3)
+
+                self.assertEqual(final_state["status"], "terminated_externally")
+                self.assertEqual(final_state["termination_signal"], 15)
+                events = catcher.wait_for_events(1, timeout=5.0)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["event_type"], "watchdog_terminated")
+                self.assertTrue(all(catcher.signature_ok))
 
 
 if __name__ == "__main__":

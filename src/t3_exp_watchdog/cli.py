@@ -22,9 +22,14 @@ from .config import (
     save_webhook_credentials,
 )
 from .monitor import ExperimentWatchdog
-from .proc import is_same_process_alive, spawn_detached, terminate_process
+from .proc import (
+    is_same_process_alive,
+    read_process_cgroup,
+    spawn_detached_info,
+    terminate_process,
+)
 from .redact import mask_secret_preview
-from .state import TERMINAL_STATUSES, StateStore, utc_now_iso
+from .state import TERMINAL_STATUSES, StateStore, stop_marker_path, utc_now_iso
 from .webhook import send_webhook_once
 
 
@@ -127,6 +132,11 @@ def _add_watch_args(parser: argparse.ArgumentParser) -> None:
         help="Webhook 断网或 5xx 时的最大重试分钟数（默认：60）。",
     )
     parser.add_argument("--state-file", help="指定状态回执 JSON 的保存路径。")
+    parser.add_argument(
+        "--isolation",
+        choices=("auto", "systemd", "none"),
+        help="后台脱离隔离策略（默认：auto；Linux 下优先用独立 systemd --user scope 防止被 T3/Codex 会话控制组误杀）。",
+    )
     parser.add_argument("--profile", help="凭据配置名（默认：default）。")
     parser.add_argument("--credentials-file", help="指定本地私有凭据 JSON 文件路径。")
     parser.add_argument("--webhook-url", help="临时覆盖 Webhook URL（推荐用 init-webhook 或环境变量）。")
@@ -196,6 +206,13 @@ def _build_watch_config(args: argparse.Namespace) -> WatchConfig:
         cfg.webhook_retry_minutes = args.webhook_retry_minutes
     if args.state_file:
         cfg.state_file = args.state_file
+    isolation_choice = args.isolation or os.environ.get("T3_WATCHDOG_ISOLATION")
+    if isolation_choice:
+        if isolation_choice not in ("auto", "systemd", "none"):
+            raise ValueError(
+                f"Unsupported isolation mode: {isolation_choice!r} (expected 'auto', 'systemd', or 'none')"
+            )
+        cfg.isolation = isolation_choice
     if args.profile:
         cfg.profile = args.profile
     if args.credentials_file:
@@ -333,8 +350,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_start(args: argparse.Namespace) -> int:
     cfg = _build_watch_config(args)
+    cfg.launch_id = uuid.uuid4().hex
     state_path = cfg.resolved_state_file()
     state_path.parent.mkdir(parents=True, exist_ok=True)
+    marker = stop_marker_path(state_path)
+    if marker.is_file():
+        try:
+            marker.unlink()
+        except OSError:
+            pass
 
     # Write a non-secret runtime config snapshot beside the state file
     cfg_snapshot_path = state_path.with_suffix(".config.json")
@@ -349,6 +373,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
     if args.webhook_secret:
         child_env["T3_WATCHDOG_WEBHOOK_SECRET"] = args.webhook_secret
 
+    caller_cgroup = read_process_cgroup(os.getpid())
     watchdog_log = state_path.with_suffix(".watchdog.log")
     argv = [
         sys.executable,
@@ -358,36 +383,66 @@ def _cmd_start(args: argparse.Namespace) -> int:
         "--config",
         str(cfg_snapshot_path),
     ]
-    pid = spawn_detached(argv, cwd=cfg.cwd, log_path=watchdog_log, env=child_env)
+    spawn_res = spawn_detached_info(
+        argv,
+        cwd=cfg.cwd,
+        log_path=watchdog_log,
+        env=child_env,
+        isolation=cfg.isolation,
+        unit_hint=cfg.run_id,
+    )
+
+    def _try_load_receipt() -> dict[str, Any] | None:
+        if not state_path.is_file():
+            return None
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        if loaded.get("launch_id") == cfg.launch_id and loaded.get("status") != "starting":
+            return loaded
+        return None
 
     # Wait briefly for detached watchdog to initialize its state receipt
     deadline = time.monotonic() + float(args.startup_wait_seconds)
     receipt: dict[str, Any] | None = None
     while time.monotonic() < deadline:
-        if state_path.is_file():
-            try:
-                loaded = json.loads(state_path.read_text(encoding="utf-8"))
-                if loaded.get("watchdog_pid") == pid and loaded.get("status") != "starting":
-                    receipt = loaded
-                    break
-            except (OSError, json.JSONDecodeError):
-                pass
-        if not is_same_process_alive(pid, None):
+        receipt = _try_load_receipt()
+        if receipt is not None:
+            break
+        if not is_same_process_alive(spawn_res.pid, None):
+            receipt = _try_load_receipt()
             break
         time.sleep(0.1)
 
-    alive = is_same_process_alive(pid, receipt.get("watchdog_start_id") if receipt else None)
-    out = {
+    wd_pid = int(receipt["watchdog_pid"]) if receipt and receipt.get("watchdog_pid") else spawn_res.pid
+    alive = is_same_process_alive(wd_pid, receipt.get("watchdog_start_id") if receipt else None)
+    watchdog_cgroup = (
+        (receipt.get("watchdog_cgroup") if receipt else None) or read_process_cgroup(wd_pid)
+    )
+    cgroup_isolated: bool | None = None
+    if caller_cgroup and watchdog_cgroup:
+        cgroup_isolated = watchdog_cgroup != caller_cgroup
+
+    out: dict[str, Any] = {
         "ok": bool(receipt is not None and (alive or receipt.get("status") in TERMINAL_STATUSES)),
         "run_id": cfg.run_id,
-        "watchdog_pid": pid,
+        "watchdog_pid": wd_pid,
         "watchdog_alive": alive,
         "status": receipt.get("status") if receipt else "startup_unconfirmed",
         "target_pid": receipt.get("target_pid") if receipt else cfg.pid,
         "state_file": str(state_path),
         "watchdog_log": str(watchdog_log),
         "webhook_configured": receipt.get("webhook_configured") if receipt else None,
+        "isolation_mode": spawn_res.isolation_mode,
+        "systemd_unit": spawn_res.systemd_unit,
+        "cgroup_isolated": cgroup_isolated,
+        "watchdog_cgroup": watchdog_cgroup,
     }
+    if spawn_res.fallback_reason:
+        out["isolation_fallback_reason"] = spawn_res.fallback_reason
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0 if out["ok"] else 1
 
@@ -417,9 +472,16 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     store = StateStore(state_path)
     data = store.load()
     wd_pid = data.get("watchdog_pid")
+    marker = stop_marker_path(state_path)
     stopped = False
     if wd_pid:
+        marker.write_text(utc_now_iso() + "\n", encoding="utf-8")
         stopped = terminate_process(int(wd_pid), data.get("watchdog_start_id"))
+        if not stopped and marker.is_file():
+            try:
+                marker.unlink()
+            except OSError:
+                pass
 
     if data.get("status") not in TERMINAL_STATUSES:
         data["status"] = "stopped"
@@ -476,7 +538,7 @@ def _cmd_print_t3_task(_args: argparse.Namespace) -> int:
             "请按以下顺序处理：\n"
             "1. 先独立核查工作区中的 state_file、进程存活状态及真实日志/回执文件，确认现场情况。\n"
             "2. 若为 completed（正常完工）：执行最终验收与汇总，并给出简洁清晰的结题报告。\n"
-            "3. 若为 failed / error_file / stalled / gpu_idle / exited_unexpectedly（异常或卡死）：先查明根因，禁止盲目重启；仅在确认修复安全且符合实验合同时用新 run_id 重新交由盯梢器续跑，否则清楚汇报阻塞原因并停机。"
+            "3. 若为 failed / error_file / stalled / gpu_idle / exited_unexpectedly / watchdog_terminated（异常、卡死或被系统提前回收）：先查明根因，禁止盲目重启；仅在确认修复安全且符合实验合同时用新 run_id 重新交由盯梢器续跑，否则清楚汇报阻塞原因并停机。"
         ),
     }
     print(json.dumps(template, indent=2, ensure_ascii=False))

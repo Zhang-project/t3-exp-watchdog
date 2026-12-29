@@ -22,10 +22,15 @@ from .detectors import (
     query_gpu_readings,
     read_log_tail,
 )
-from .proc import get_process_status, is_same_process_alive
+from .proc import get_process_status, is_same_process_alive, read_process_cgroup
 from .redact import redact_text
-from .state import StateStore, utc_now_iso
-from .webhook import DeliveryResult, deliver_webhook_with_retry, run_local_event_hook
+from .state import StateStore, stop_marker_path, utc_now_iso
+from .webhook import (
+    DeliveryResult,
+    deliver_webhook_with_retry,
+    run_local_event_hook,
+    send_webhook_once,
+)
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,7 @@ class ExperimentWatchdog:
             extra_secrets=credentials.secret_literals(),
         )
         self.stop_requested = False
+        self._stop_signal: int | None = None
         self._child: subprocess.Popen[bytes] | None = None
         self._child_log_handle = None
         self._event_seq = 0
@@ -75,7 +81,8 @@ class ExperimentWatchdog:
         self.stop_requested = True
 
     def _install_signal_handlers(self) -> None:
-        def _handle(_signum: int, _frame: Any) -> None:
+        def _handle(signum: int, _frame: Any) -> None:
+            self._stop_signal = signum
             self.stop_requested = True
 
         for sig_name in ("SIGINT", "SIGTERM"):
@@ -293,19 +300,28 @@ class ExperimentWatchdog:
         start_monotonic = self.monotonic_fn()
         my_pid = os.getpid()
         my_status = get_process_status(my_pid)
+        stop_marker = stop_marker_path(self.state_store.path)
+        if stop_marker.is_file():
+            try:
+                stop_marker.unlink()
+            except OSError:
+                pass
 
         target_pid: int | None = None
         target_start_id: str | None = None
 
         self._state = {
             "run_id": self.config.run_id,
+            "launch_id": self.config.launch_id,
             "status": "starting",
             "created_at": utc_now_iso(),
             "host": socket.gethostname(),
             "watchdog_pid": my_pid,
             "watchdog_start_id": my_status.start_id,
+            "watchdog_cgroup": read_process_cgroup(my_pid),
             "target_pid": None,
             "target_start_id": None,
+            "target_cgroup": None,
             "mode": (
                 "wrap"
                 if self.config.command
@@ -332,6 +348,9 @@ class ExperimentWatchdog:
 
             self._state["target_pid"] = target_pid
             self._state["target_start_id"] = target_start_id
+            self._state["target_cgroup"] = (
+                read_process_cgroup(target_pid) if target_pid is not None else None
+            )
             self._state["status"] = "watching"
             self.state_store.save(self._state)
 
@@ -623,7 +642,70 @@ class ExperimentWatchdog:
                     if self._child is not None and self._child.poll() is not None:
                         break
 
-            # Stopped cleanly by request
+            # Distinguish explicit `t3-watchdog stop` from unexpected external SIGTERM/SIGINT
+            intentional_stop = stop_marker.is_file()
+            if intentional_stop:
+                try:
+                    stop_marker.unlink()
+                except OSError:
+                    pass
+
+            if not intentional_stop and self._stop_signal is not None:
+                sig_num = int(self._stop_signal)
+                self._state["termination_signal"] = sig_num
+                now = self.monotonic_fn()
+                ev = WatchEvent(
+                    event_type="watchdog_terminated",
+                    severity="error",
+                    terminal=True,
+                    reason=(
+                        f"Watchdog received unexpected signal {sig_num} without 't3-watchdog stop' "
+                        "(possible systemd/session cgroup reaper or host preemption)."
+                    ),
+                )
+                wakes_sent = int(self._state.get("wakes_sent", 0))
+                if wakes_sent < self.config.max_wakes and (
+                    self.credentials.url or self.config.on_event_cmd
+                ):
+                    self._event_seq += 1
+                    event_id = (
+                        f"{self.config.run_id}:{ev.event_type}:{self._event_seq}:{uuid.uuid4().hex[:8]}"
+                    )
+                    payload = self._build_payload(ev, event_id, now - start_monotonic)
+                    delivery_record: dict[str, Any] = {
+                        "timestamp": utc_now_iso(),
+                        "event_id": event_id,
+                        "event_type": ev.event_type,
+                        "severity": ev.severity,
+                        "reason": payload["reason"],
+                        "termination_signal": sig_num,
+                    }
+                    webhook_ok = False
+                    if self.credentials.url:
+                        res = send_webhook_once(
+                            self.credentials,
+                            payload,
+                            timeout_seconds=min(3.0, self.config.webhook_timeout_seconds),
+                        )
+                        webhook_ok = res.ok
+                        delivery_record["webhook"] = {
+                            "ok": res.ok,
+                            "status_code": res.status_code,
+                            "attempts": res.attempts,
+                            "error": res.error,
+                        }
+                    local_ok = False
+                    if self.config.on_event_cmd:
+                        local_ok, hook_out = run_local_event_hook(self.config.on_event_cmd, payload)
+                        delivery_record["local_hook"] = {"ok": local_ok, "output_preview": hook_out}
+                    self._state["events"].append(delivery_record)
+                    if webhook_ok or local_ok:
+                        self._state["wakes_sent"] = wakes_sent + 1
+                self._state["status"] = "terminated_externally"
+                self.state_store.save(self._state)
+                return self._state
+
+            # Stopped cleanly by explicit request
             self._state["status"] = "stopped"
             self.state_store.save(self._state)
             return self._state

@@ -37,7 +37,8 @@ HMAC-SHA256 签名 POST → T3 Code 官方 Webhook（schedule_task）
 ```
 
 ### 相比 Linux 专用监控脚本的优势
-- **原生支持 Windows**：使用 Win32 `ctypes`（`OpenProcess` / `GetProcessTimes` + `DETACHED_PROCESS`），不依赖 Linux 的 `fcntl` 或 `/proc`，同时兼容 Linux 与 macOS；
+- **原生支持 Windows 与 Linux cgroup 脱离**：Windows 下使用 Win32 `ctypes`（`OpenProcess` / `GetProcessTimes` + `DETACHED_PROCESS`）；Linux 下 `start` 默认自动检测并用 `systemd-run --user --scope --collect --property=KillMode=process` 脱离 T3 Code / Codex / SSH 的瞬态会话控制组（如 `t3code-codex-*.scope`），防止回合结束 2 分钟后后台进程被整组 `SIGTERM` 误杀，无 systemd 时自动回退 `setsid`；
+- **异常外部终止兜底告警**：区分主动 `t3-watchdog stop` 与外部意外 `SIGTERM`（如控制组回收/抢占），外部意外终止时尽力发出 `watchdog_terminated` 告警而非静默退出；
 - **零第三方运行时依赖**：纯 Python 3.10+ 标准库，离线/内网训练环境开箱即用；
 - **走 T3 Code 官方通道**：直接对接 T3 Code 原生 `schedule_task`（`type: "webhook"`），支持 HMAC 签名校验、`replayKey`/`coalesceKey` 去重，以及 `freshSession: true`（每次唤醒用干净上下文，最大限度省 Token）。
 
@@ -160,6 +161,7 @@ t3-watchdog stop exp-seed42
 | `--gpu-idle-minutes` | 关闭 | 可选：所有被监控 GPU 连续空转多少分钟触发 `gpu_idle`（纯 CPU 阶段请勿开启） |
 | `--max-wakes` | `3` | **熔断上限**：单次实验最多允许唤醒 AI 的次数 |
 | `--cooldown-seconds` | `1800` | 同类非终态告警（卡死/日志报错/GPU 空转）的冷却间隔（秒） |
+| `--isolation` | `auto` | 后台隔离策略：`auto`（Linux 优先用独立 `systemd-run --user --scope` 脱离会话 cgroup，不可用时回退 `setsid`）、`systemd`（强制要求）、`none`（仅 `setsid`） |
 | `--no-wake-on-success` | 关 | 加上后正常完工保持静默，只在出问题时唤醒 |
 | `--stop-on-alert` | 关 | 加上后首次异常告警发出即停止盯梢 |
 

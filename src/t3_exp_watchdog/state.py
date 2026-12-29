@@ -19,9 +19,14 @@ TERMINAL_STATUSES = frozenset(
         "completed_silent",
         "circuit_breaker_tripped",
         "stopped",
+        "terminated_externally",
         "error",
     }
 )
+
+
+def stop_marker_path(state_path: str | Path) -> Path:
+    return Path(state_path).expanduser().resolve().with_suffix(".stop_requested")
 
 
 def utc_now_iso() -> str:
