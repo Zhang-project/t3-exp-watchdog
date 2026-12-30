@@ -1,15 +1,17 @@
-"""Experiment health detectors: log scanning, stall detection, sentinel files, and GPU idle."""
+"""Experiment health detectors: log scanning, stall detection, sentinel files, GPU idle, and host/tree resources."""
 
 from __future__ import annotations
 
+import ctypes
 import glob
 import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 
 def read_log_tail(
@@ -249,3 +251,386 @@ def query_gpu_readings(
             )
         )
     return readings if readings else None
+
+
+@dataclass(frozen=True)
+class SystemReading:
+    """Snapshot of host RAM/CPU health and target process-tree threads/RSS."""
+
+    host_mem_total_mb: float | None = None
+    host_mem_used_mb: float | None = None
+    host_mem_avail_mb: float | None = None
+    host_mem_percent: float | None = None
+    host_cpu_percent: float | None = None
+    host_load1: float | None = None
+    cpu_count: int | None = None
+    target_tree_pids: int | None = None
+    target_tree_threads: int | None = None
+    target_tree_rss_mb: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "host_mem_total_gib": (
+                round(self.host_mem_total_mb / 1024.0, 2)
+                if self.host_mem_total_mb is not None
+                else None
+            ),
+            "host_mem_used_gib": (
+                round(self.host_mem_used_mb / 1024.0, 2)
+                if self.host_mem_used_mb is not None
+                else None
+            ),
+            "host_mem_avail_gib": (
+                round(self.host_mem_avail_mb / 1024.0, 2)
+                if self.host_mem_avail_mb is not None
+                else None
+            ),
+            "host_mem_percent": (
+                round(self.host_mem_percent, 1) if self.host_mem_percent is not None else None
+            ),
+            "host_cpu_percent": (
+                round(self.host_cpu_percent, 1) if self.host_cpu_percent is not None else None
+            ),
+            "host_load1": round(self.host_load1, 2) if self.host_load1 is not None else None,
+            "cpu_count": self.cpu_count,
+            "target_tree_pids": self.target_tree_pids,
+            "target_tree_threads": self.target_tree_threads,
+            "target_tree_rss_gib": (
+                round(self.target_tree_rss_mb / 1024.0, 2)
+                if self.target_tree_rss_mb is not None
+                else None
+            ),
+        }
+
+
+def _read_linux_meminfo() -> tuple[float, float, float, float] | None:
+    """Return (total_mb, used_mb, avail_mb, used_percent) from /proc/meminfo."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    vals: dict[str, int] = {}
+    try:
+        for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split(":")
+            if len(parts) != 2:
+                continue
+            key = parts[0].strip()
+            fields = parts[1].strip().split()
+            if not fields:
+                continue
+            try:
+                vals[key] = int(fields[0])
+            except ValueError:
+                continue
+    except OSError:
+        return None
+    total_kb = vals.get("MemTotal")
+    if not total_kb or total_kb <= 0:
+        return None
+    if "MemAvailable" in vals:
+        avail_kb = vals["MemAvailable"]
+    else:
+        avail_kb = vals.get("MemFree", 0) + vals.get("Buffers", 0) + vals.get("Cached", 0)
+    avail_kb = max(0, min(total_kb, avail_kb))
+    used_kb = max(0, total_kb - avail_kb)
+    total_mb = total_kb / 1024.0
+    used_mb = used_kb / 1024.0
+    avail_mb = avail_kb / 1024.0
+    pct = (used_kb / total_kb) * 100.0
+    return total_mb, used_mb, avail_mb, pct
+
+
+def _read_linux_cpu_ticks() -> tuple[int, int] | None:
+    """Return (idle_ticks, total_ticks) from /proc/stat."""
+    stat_file = Path("/proc/stat")
+    if not stat_file.is_file():
+        return None
+    try:
+        first = stat_file.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+    except (OSError, IndexError):
+        return None
+    parts = first.split()
+    if len(parts) < 5 or parts[0] != "cpu":
+        return None
+    try:
+        nums = [int(x) for x in parts[1:]]
+    except ValueError:
+        return None
+    idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+    total = sum(nums)
+    return idle, total
+
+
+def _read_linux_process_tree(root_pid: int) -> tuple[int, int, float] | None:
+    """Return (pid_count, total_threads, total_rss_mb) for root_pid and all descendants."""
+    if root_pid <= 0:
+        return None
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+
+    children_by_ppid: dict[int, list[int]] = {}
+    root_seen = False
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return None
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            text = (proc_root / entry.name / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        closing = text.rfind(")")
+        if closing == -1:
+            continue
+        fields = text[closing + 2 :].split()
+        if len(fields) < 2:
+            continue
+        if fields[0] == "Z":
+            continue
+        try:
+            ppid = int(fields[1])
+        except ValueError:
+            continue
+        if pid == root_pid:
+            root_seen = True
+        children_by_ppid.setdefault(ppid, []).append(pid)
+
+    if not root_seen:
+        return None
+
+    tree_pids: list[int] = []
+    stack = [root_pid]
+    visited: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        tree_pids.append(cur)
+        for child in children_by_ppid.get(cur, ()):
+            if child not in visited:
+                stack.append(child)
+
+    total_threads = 0
+    total_rss_kb = 0
+    alive_count = 0
+    for pid in tree_pids:
+        status_path = proc_root / str(pid) / "status"
+        try:
+            text = status_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        alive_count += 1
+        threads_val = 1
+        for line in text.splitlines():
+            if line.startswith("Threads:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        threads_val = int(parts[1])
+                    except ValueError:
+                        pass
+            elif line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        total_rss_kb += int(parts[1])
+                    except ValueError:
+                        pass
+        total_threads += max(1, threads_val)
+
+    if alive_count == 0:
+        return None
+    return alive_count, total_threads, total_rss_kb / 1024.0
+
+
+if sys.platform == "win32":
+
+    class _MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    class _WIN_FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    _win_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _win_k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(_MEMORYSTATUSEX)]
+    _win_k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+    _win_k32.GetSystemTimes.argtypes = [
+        ctypes.POINTER(_WIN_FILETIME),
+        ctypes.POINTER(_WIN_FILETIME),
+        ctypes.POINTER(_WIN_FILETIME),
+    ]
+    _win_k32.GetSystemTimes.restype = ctypes.c_int
+    _win_k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    _win_k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    _win_k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+    _win_k32.Process32FirstW.restype = ctypes.c_int
+    _win_k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+    _win_k32.Process32NextW.restype = ctypes.c_int
+    _win_k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _win_k32.CloseHandle.restype = ctypes.c_int
+
+
+def _read_windows_memory() -> tuple[float, float, float, float] | None:
+    if sys.platform != "win32":
+        return None
+    st = _MEMORYSTATUSEX()
+    st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+    if not _win_k32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        return None
+    total = float(st.ullTotalPhys)
+    avail = float(st.ullAvailPhys)
+    if total <= 0:
+        return None
+    used = max(0.0, total - avail)
+    return (
+        total / (1024.0 * 1024.0),
+        used / (1024.0 * 1024.0),
+        avail / (1024.0 * 1024.0),
+        (used / total) * 100.0,
+    )
+
+
+def _read_windows_cpu_ticks() -> tuple[int, int] | None:
+    if sys.platform != "win32":
+        return None
+    idle = _WIN_FILETIME()
+    kernel = _WIN_FILETIME()
+    user = _WIN_FILETIME()
+    if not _win_k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    idle_t = (idle.dwHighDateTime << 32) | idle.dwLowDateTime
+    kernel_t = (kernel.dwHighDateTime << 32) | kernel.dwLowDateTime
+    user_t = (user.dwHighDateTime << 32) | user.dwLowDateTime
+    # On Windows, kernel_t already includes idle_t.
+    return idle_t, kernel_t + user_t
+
+
+def _read_windows_process_tree(root_pid: int) -> tuple[int, int, float | None] | None:
+    if sys.platform != "win32" or root_pid <= 0:
+        return None
+    snap = _win_k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return None
+    children_by_ppid: dict[int, list[int]] = {}
+    threads_by_pid: dict[int, int] = {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = _win_k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            pid = int(entry.th32ProcessID)
+            ppid = int(entry.th32ParentProcessID)
+            threads_by_pid[pid] = int(entry.cntThreads)
+            children_by_ppid.setdefault(ppid, []).append(pid)
+            ok = _win_k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        _win_k32.CloseHandle(snap)
+
+    if root_pid not in threads_by_pid:
+        return None
+
+    stack = [root_pid]
+    visited: set[int] = set()
+    total_threads = 0
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        total_threads += max(1, threads_by_pid.get(cur, 1))
+        for child in children_by_ppid.get(cur, ()):
+            if child not in visited:
+                stack.append(child)
+    return len(visited), total_threads, None
+
+
+class SystemResourceSampler:
+    """Zero-dependency stateful host RAM/CPU and target process-tree resource sampler."""
+
+    def __init__(self) -> None:
+        self._prev_cpu: tuple[int, int] | None = None
+
+    def _sample_cpu_percent(self) -> float | None:
+        ticks = (
+            _read_linux_cpu_ticks()
+            if sys.platform.startswith("linux")
+            else (_read_windows_cpu_ticks() if sys.platform == "win32" else None)
+        )
+        if ticks is None:
+            return None
+        prev = self._prev_cpu
+        self._prev_cpu = ticks
+        if prev is None:
+            return None
+        d_idle = ticks[0] - prev[0]
+        d_total = ticks[1] - prev[1]
+        if d_total <= 0:
+            return None
+        busy = max(0.0, min(float(d_total), float(d_total - d_idle)))
+        return (busy / float(d_total)) * 100.0
+
+    def sample(self, target_pid: int | None = None) -> SystemReading | None:
+        mem = (
+            _read_linux_meminfo()
+            if sys.platform.startswith("linux")
+            else (_read_windows_memory() if sys.platform == "win32" else None)
+        )
+        cpu_pct = self._sample_cpu_percent()
+        load1: float | None = None
+        if hasattr(os, "getloadavg"):
+            try:
+                load1 = float(os.getloadavg()[0])
+            except OSError:
+                load1 = None
+        tree: tuple[int, int, float | None] | None = None
+        if target_pid is not None and target_pid > 0:
+            if sys.platform.startswith("linux"):
+                tree = _read_linux_process_tree(target_pid)
+            elif sys.platform == "win32":
+                tree = _read_windows_process_tree(target_pid)
+
+        if mem is None and cpu_pct is None and load1 is None and tree is None:
+            return None
+
+        return SystemReading(
+            host_mem_total_mb=mem[0] if mem else None,
+            host_mem_used_mb=mem[1] if mem else None,
+            host_mem_avail_mb=mem[2] if mem else None,
+            host_mem_percent=mem[3] if mem else None,
+            host_cpu_percent=cpu_pct,
+            host_load1=load1,
+            cpu_count=os.cpu_count(),
+            target_tree_pids=tree[0] if tree else None,
+            target_tree_threads=tree[1] if tree else None,
+            target_tree_rss_mb=tree[2] if tree else None,
+        )

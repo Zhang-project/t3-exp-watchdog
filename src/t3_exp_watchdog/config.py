@@ -64,6 +64,25 @@ class WatchConfig:
     gpu_idle_minutes: float | None = None
     gpu_util_threshold: int = 5
     gpu_indices: list[int] | None = None
+    # Host & target-tree resource guards (RAM / CPU / threads / Linux cgroup hard fences)
+    resource_poll_seconds: float | None = None
+    resource_sustain_seconds: float = 10.0
+    kill_sustain_seconds: float = 5.0
+    max_ram_percent: float | None = None
+    min_ram_avail_gib: float | None = None
+    kill_ram_percent: float | None = None
+    kill_min_ram_avail_gib: float | None = None
+    max_cpu_percent: float | None = None
+    cpu_high_minutes: float = 5.0
+    kill_cpu_minutes: float | None = None
+    max_threads: int | None = None
+    kill_threads: int | None = None
+    thread_limit: int | None = None
+    target_memory_high: str | None = None
+    target_memory_max: str | None = None
+    target_memory_swap_max: str | None = None
+    target_cpu_quota: str | None = None
+    target_tasks_max: int | None = None
     error_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_ERROR_PATTERNS))
     disable_default_error_patterns: bool = False
     # Wakeup & circuit breaker policy
@@ -97,6 +116,32 @@ class WatchConfig:
             return []
         return list(self.error_patterns)
 
+    def has_resource_guards(self) -> bool:
+        return any(
+            x is not None
+            for x in (
+                self.max_ram_percent,
+                self.min_ram_avail_gib,
+                self.kill_ram_percent,
+                self.kill_min_ram_avail_gib,
+                self.max_cpu_percent,
+                self.max_threads,
+                self.kill_threads,
+            )
+        )
+
+    def has_target_cgroup_limits(self) -> bool:
+        return any(
+            x is not None
+            for x in (
+                self.target_memory_high,
+                self.target_memory_max,
+                self.target_memory_swap_max,
+                self.target_cpu_quota,
+                self.target_tasks_max,
+            )
+        )
+
     def to_public_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
@@ -113,6 +158,24 @@ class WatchConfig:
             "gpu_idle_minutes": self.gpu_idle_minutes,
             "gpu_util_threshold": self.gpu_util_threshold,
             "gpu_indices": self.gpu_indices,
+            "resource_poll_seconds": self.resource_poll_seconds,
+            "resource_sustain_seconds": self.resource_sustain_seconds,
+            "kill_sustain_seconds": self.kill_sustain_seconds,
+            "max_ram_percent": self.max_ram_percent,
+            "min_ram_avail_gib": self.min_ram_avail_gib,
+            "kill_ram_percent": self.kill_ram_percent,
+            "kill_min_ram_avail_gib": self.kill_min_ram_avail_gib,
+            "max_cpu_percent": self.max_cpu_percent,
+            "cpu_high_minutes": self.cpu_high_minutes,
+            "kill_cpu_minutes": self.kill_cpu_minutes,
+            "max_threads": self.max_threads,
+            "kill_threads": self.kill_threads,
+            "thread_limit": self.thread_limit,
+            "target_memory_high": self.target_memory_high,
+            "target_memory_max": self.target_memory_max,
+            "target_memory_swap_max": self.target_memory_swap_max,
+            "target_cpu_quota": self.target_cpu_quota,
+            "target_tasks_max": self.target_tasks_max,
             "error_patterns": list(self.error_patterns),
             "disable_default_error_patterns": self.disable_default_error_patterns,
             "wake_on_success": self.wake_on_success,
@@ -174,6 +237,72 @@ class WatchConfig:
             gpu_indices=(
                 [int(i) for i in data["gpu_indices"]]
                 if data.get("gpu_indices") is not None
+                else None
+            ),
+            resource_poll_seconds=(
+                float(data["resource_poll_seconds"])
+                if data.get("resource_poll_seconds") is not None
+                else None
+            ),
+            resource_sustain_seconds=float(data.get("resource_sustain_seconds", 10.0)),
+            kill_sustain_seconds=float(data.get("kill_sustain_seconds", 5.0)),
+            max_ram_percent=(
+                float(data["max_ram_percent"])
+                if data.get("max_ram_percent") is not None
+                else None
+            ),
+            min_ram_avail_gib=(
+                float(data["min_ram_avail_gib"])
+                if data.get("min_ram_avail_gib") is not None
+                else None
+            ),
+            kill_ram_percent=(
+                float(data["kill_ram_percent"])
+                if data.get("kill_ram_percent") is not None
+                else None
+            ),
+            kill_min_ram_avail_gib=(
+                float(data["kill_min_ram_avail_gib"])
+                if data.get("kill_min_ram_avail_gib") is not None
+                else None
+            ),
+            max_cpu_percent=(
+                float(data["max_cpu_percent"])
+                if data.get("max_cpu_percent") is not None
+                else None
+            ),
+            cpu_high_minutes=float(data.get("cpu_high_minutes", 5.0)),
+            kill_cpu_minutes=(
+                float(data["kill_cpu_minutes"])
+                if data.get("kill_cpu_minutes") is not None
+                else None
+            ),
+            max_threads=(
+                int(data["max_threads"]) if data.get("max_threads") is not None else None
+            ),
+            kill_threads=(
+                int(data["kill_threads"]) if data.get("kill_threads") is not None else None
+            ),
+            thread_limit=(
+                int(data["thread_limit"]) if data.get("thread_limit") is not None else None
+            ),
+            target_memory_high=(
+                str(data["target_memory_high"]) if data.get("target_memory_high") else None
+            ),
+            target_memory_max=(
+                str(data["target_memory_max"]) if data.get("target_memory_max") else None
+            ),
+            target_memory_swap_max=(
+                str(data["target_memory_swap_max"])
+                if data.get("target_memory_swap_max")
+                else None
+            ),
+            target_cpu_quota=(
+                str(data["target_cpu_quota"]) if data.get("target_cpu_quota") else None
+            ),
+            target_tasks_max=(
+                int(data["target_tasks_max"])
+                if data.get("target_tasks_max") is not None
                 else None
             ),
             error_patterns=patterns,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "t3-exp-watchdog"
-version = "0.2.0"
+version = "0.3.0"
 description = "零 Token 消耗、跨平台的本地实验盯梢器，支持通过 HMAC-SHA256 签名的 T3 Code 官方 Webhook 自动唤醒远程执行器。"
 readme = "README.md"
 license = { file = "LICENSE" }

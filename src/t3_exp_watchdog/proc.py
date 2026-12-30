@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -148,6 +149,152 @@ def terminate_process(pid: int, expected_start_id: str | None = None) -> bool:
         return True
     except OSError:
         return False
+
+
+def terminate_process_tree(
+    pid: int,
+    *,
+    expected_start_id: str | None = None,
+    grace_seconds: float = 5.0,
+    systemd_unit: str | None = None,
+) -> bool:
+    """Safely terminate a wrapped experiment process tree/scope (SIGTERM then SIGKILL)."""
+    if systemd_unit and sys.platform.startswith("linux"):
+        systemctl = shutil.which("systemctl")
+        if systemctl:
+            try:
+                subprocess.run(
+                    [systemctl, "--user", "kill", "--signal=SIGTERM", systemd_unit],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            deadline = time.monotonic() + max(0.0, grace_seconds)
+            while time.monotonic() < deadline and is_same_process_alive(pid, expected_start_id):
+                time.sleep(0.1)
+            if is_same_process_alive(pid, expected_start_id):
+                try:
+                    subprocess.run(
+                        [systemctl, "--user", "kill", "--signal=SIGKILL", systemd_unit],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5.0,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            return True
+
+    if not is_same_process_alive(pid, expected_start_id):
+        return False
+
+    if sys.platform == "win32":
+        taskkill = shutil.which("taskkill")
+        if taskkill:
+            try:
+                res = subprocess.run(
+                    [taskkill, "/PID", str(int(pid)), "/T", "/F"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return terminate_process(pid, expected_start_id)
+
+    # POSIX: wrapped child was launched with start_new_session=True, so pgid == pid
+    signaled = False
+    try:
+        pgid = os.getpgid(pid)
+        if pgid == pid:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+        signaled = True
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + max(0.0, grace_seconds)
+    while time.monotonic() < deadline and is_same_process_alive(pid, expected_start_id):
+        time.sleep(0.1)
+
+    if is_same_process_alive(pid, expected_start_id):
+        try:
+            pgid = os.getpgid(pid)
+            if pgid == pid:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return signaled
+
+
+def build_target_scope_command(
+    command: Sequence[str],
+    *,
+    unit_hint: str | None = None,
+    memory_high: str | None = None,
+    memory_max: str | None = None,
+    memory_swap_max: str | None = None,
+    cpu_quota: str | None = None,
+    tasks_max: int | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[list[str], str | None, str | None]:
+    """Wrap an experiment command in a dedicated Linux systemd --user scope with cgroup v2 limits.
+
+    Running the experiment inside its own child scope keeps the watchdog, OS, and remote desktop
+    completely outside the memory/CPU/tasks cap so kernel OOM kills only the runaway experiment.
+    Returns (argv, systemd_unit_or_None, fallback_reason_or_None).
+    """
+    has_limits = any(
+        x is not None
+        for x in (memory_high, memory_max, memory_swap_max, cpu_quota, tasks_max)
+    )
+    if not has_limits:
+        return list(command), None, None
+    if not sys.platform.startswith("linux"):
+        return list(command), None, "cgroup_limits_require_linux"
+    ok, reason = probe_systemd_user_scope(env=env)
+    if not ok:
+        return list(command), None, reason or "systemd_user_unavailable"
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run:
+        return list(command), None, "systemd_run_not_found"
+
+    unit_name = build_systemd_unit_name(f"exp-{unit_hint or 'run'}")
+    prefix = [
+        systemd_run,
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--unit",
+        unit_name,
+        "--property=OOMPolicy=kill",
+    ]
+    if memory_high:
+        prefix.append(f"--property=MemoryHigh={memory_high}")
+    if memory_max:
+        prefix.append(f"--property=MemoryMax={memory_max}")
+    if memory_swap_max:
+        prefix.append(f"--property=MemorySwapMax={memory_swap_max}")
+    if cpu_quota:
+        prefix.append(f"--property=CPUQuota={cpu_quota}")
+    if tasks_max is not None and tasks_max > 0:
+        prefix.append(f"--property=TasksMax={int(tasks_max)}")
+    prefix.append("--")
+    prefix.extend(command)
+    return prefix, unit_name, None
 
 
 def read_process_cgroup(pid: int) -> str | None:

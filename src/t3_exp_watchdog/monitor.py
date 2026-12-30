@@ -18,11 +18,19 @@ from .detectors import (
     GpuReading,
     IncrementalLogScanner,
     PathActivityTracker,
+    SystemReading,
+    SystemResourceSampler,
     find_matching_files,
     query_gpu_readings,
     read_log_tail,
 )
-from .proc import get_process_status, is_same_process_alive, read_process_cgroup
+from .proc import (
+    build_target_scope_command,
+    get_process_status,
+    is_same_process_alive,
+    read_process_cgroup,
+    terminate_process_tree,
+)
 from .redact import redact_text
 from .state import StateStore, stop_marker_path, utc_now_iso
 from .webhook import (
@@ -44,6 +52,7 @@ class WatchEvent:
     matched_pattern: str | None = None
     matched_line: str | None = None
     gpu_readings: tuple[dict[str, Any], ...] = ()
+    system_readings: dict[str, Any] | None = None
 
 
 class ExperimentWatchdog:
@@ -57,6 +66,7 @@ class ExperimentWatchdog:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
         gpu_query_fn: Callable[[list[int] | None], list[GpuReading] | None] = query_gpu_readings,
+        system_query_fn: Callable[[int | None], SystemReading | None] | None = None,
         backoff_schedule: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0, 300.0),
     ) -> None:
         self.config = config
@@ -64,6 +74,8 @@ class ExperimentWatchdog:
         self.sleep_fn = sleep_fn
         self.monotonic_fn = monotonic_fn
         self.gpu_query_fn = gpu_query_fn
+        self._default_sampler = SystemResourceSampler()
+        self.system_query_fn = system_query_fn or self._default_sampler.sample
         self.backoff_schedule = backoff_schedule
 
         self.state_store = StateStore(
@@ -74,6 +86,8 @@ class ExperimentWatchdog:
         self._stop_signal: int | None = None
         self._child: subprocess.Popen[bytes] | None = None
         self._child_log_handle = None
+        self._target_systemd_unit: str | None = None
+        self._target_cgroup_fallback: str | None = None
         self._event_seq = 0
         self._state: dict[str, Any] = {}
 
@@ -104,12 +118,39 @@ class ExperimentWatchdog:
             stdout_target = self._child_log_handle
             stderr_target = subprocess.STDOUT
 
+        child_env = dict(os.environ)
+        if self.config.thread_limit is not None and self.config.thread_limit > 0:
+            t_str = str(int(self.config.thread_limit))
+            for var_name in (
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS",
+                "BLIS_NUM_THREADS",
+            ):
+                child_env[var_name] = t_str
+
+        cmd_argv, target_unit, fallback = build_target_scope_command(
+            self.config.command,
+            unit_hint=self.config.run_id,
+            memory_high=self.config.target_memory_high,
+            memory_max=self.config.target_memory_max,
+            memory_swap_max=self.config.target_memory_swap_max,
+            cpu_quota=self.config.target_cpu_quota,
+            tasks_max=self.config.target_tasks_max,
+            env=child_env,
+        )
+        self._target_systemd_unit = target_unit
+        self._target_cgroup_fallback = fallback
+
         kwargs: dict[str, Any] = {
             "cwd": self.config.cwd,
             "stdin": subprocess.DEVNULL,
             "stdout": stdout_target,
             "stderr": stderr_target,
             "close_fds": True,
+            "env": child_env,
         }
         # Spawn wrapped command in its own process group/session so stopping the watchdog
         # NEVER kills the user's running experiment.
@@ -118,7 +159,7 @@ class ExperimentWatchdog:
         else:
             kwargs["start_new_session"] = True
 
-        self._child = subprocess.Popen(list(self.config.command), **kwargs)
+        self._child = subprocess.Popen(cmd_argv, **kwargs)
         status = get_process_status(self._child.pid)
         return int(self._child.pid), status.start_id
 
@@ -168,6 +209,11 @@ class ExperimentWatchdog:
             "matched_pattern": event.matched_pattern,
             "matched_line": redacted_line,
             "gpu_readings": list(event.gpu_readings),
+            "system_readings": (
+                event.system_readings
+                if event.system_readings is not None
+                else self._state.get("latest_system")
+            ),
             "log_tail": redacted_tail,
             "wakes_sent_before": int(self._state.get("wakes_sent", 0)),
             "max_wakes": self.config.max_wakes,
@@ -351,6 +397,9 @@ class ExperimentWatchdog:
             self._state["target_cgroup"] = (
                 read_process_cgroup(target_pid) if target_pid is not None else None
             )
+            self._state["target_systemd_unit"] = self._target_systemd_unit
+            if self._target_cgroup_fallback:
+                self._state["target_cgroup_fallback"] = self._target_cgroup_fallback
             self._state["status"] = "watching"
             self.state_store.save(self._state)
 
@@ -370,7 +419,258 @@ class ExperimentWatchdog:
             activity_tracker = PathActivityTracker(watched_paths, start_monotonic)
 
             gpu_idle_since: float | None = None
+            ram_warn_since: float | None = None
+            ram_kill_since: float | None = None
+            cpu_high_since: float | None = None
+            threads_warn_since: float | None = None
+            threads_kill_since: float | None = None
             grace_seconds = max(0.0, self.config.stall_grace_minutes * 60.0)
+            has_res_guards = self.config.has_resource_guards()
+            resource_interval = (
+                float(self.config.resource_poll_seconds)
+                if (self.config.resource_poll_seconds is not None and self.config.resource_poll_seconds > 0)
+                else min(5.0, max(0.2, self.config.poll_seconds))
+            )
+            last_resource_check = start_monotonic - resource_interval
+
+            def _kill_wrapped_for_resource(reason: str, sys_dict: dict[str, Any], now_ts: float) -> bool:
+                assert self._child is not None
+                terminate_process_tree(
+                    self._child.pid,
+                    expected_start_id=target_start_id,
+                    grace_seconds=5.0,
+                    systemd_unit=self._target_systemd_unit,
+                )
+                try:
+                    rc_kill = self._child.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    rc_kill = self._child.poll()
+                self._close_child_log()
+                ev = WatchEvent(
+                    event_type="resource_guard_killed",
+                    severity="error",
+                    terminal=True,
+                    reason=reason,
+                    exit_code=int(rc_kill) if rc_kill is not None else None,
+                    system_readings=sys_dict,
+                )
+                self._dispatch_event(ev, now_monotonic=now_ts, start_monotonic=start_monotonic)
+                return True
+
+            def _check_system_resources(now_ts: float, *, persist_telemetry: bool = False) -> bool:
+                nonlocal ram_warn_since, ram_kill_since, cpu_high_since
+                nonlocal threads_warn_since, threads_kill_since, last_resource_check
+                last_resource_check = now_ts
+                reading = self.system_query_fn(target_pid)
+                if reading is None:
+                    return False
+                sys_dict = reading.to_dict()
+                self._state["latest_system"] = sys_dict
+                if persist_telemetry:
+                    self.state_store.save(self._state)
+
+                if not has_res_guards:
+                    return False
+
+                avail_gib = (
+                    reading.host_mem_avail_mb / 1024.0
+                    if reading.host_mem_avail_mb is not None
+                    else None
+                )
+                used_pct = reading.host_mem_percent
+                cpu_pct = reading.host_cpu_percent
+                tree_threads = reading.target_tree_threads
+
+                # 1. Hard RAM kill guard (before OS freezes/OOM-kills desktop or relay)
+                ram_kill_hit = False
+                ram_kill_parts: list[str] = []
+                if (
+                    self.config.kill_ram_percent is not None
+                    and used_pct is not None
+                    and used_pct >= self.config.kill_ram_percent
+                ):
+                    ram_kill_hit = True
+                    ram_kill_parts.append(
+                        f"host RAM {used_pct:.1f}% >= kill threshold {self.config.kill_ram_percent:.1f}%"
+                    )
+                if (
+                    self.config.kill_min_ram_avail_gib is not None
+                    and avail_gib is not None
+                    and avail_gib <= self.config.kill_min_ram_avail_gib
+                ):
+                    ram_kill_hit = True
+                    ram_kill_parts.append(
+                        f"host RAM avail {avail_gib:.2f} GiB <= kill floor {self.config.kill_min_ram_avail_gib:.2f} GiB"
+                    )
+                if ram_kill_hit:
+                    if ram_kill_since is None:
+                        ram_kill_since = now_ts
+                    if (now_ts - ram_kill_since) >= max(0.0, self.config.kill_sustain_seconds):
+                        detail = "; ".join(ram_kill_parts)
+                        if self._child is not None:
+                            return _kill_wrapped_for_resource(
+                                f"Terminated wrapped experiment to prevent host freeze/OOM ({detail}).",
+                                sys_dict,
+                                now_ts,
+                            )
+                        ev = WatchEvent(
+                            event_type="memory_high",
+                            severity="error",
+                            terminal=False,
+                            reason=f"Critical host memory pressure ({detail}); attach mode does not kill external PID.",
+                            system_readings=sys_dict,
+                        )
+                        dispatched, outcome = self._dispatch_event(
+                            ev, now_monotonic=now_ts, start_monotonic=start_monotonic
+                        )
+                        if self.config.stop_on_alert and (dispatched or outcome == "delivery_failed"):
+                            return True
+                else:
+                    ram_kill_since = None
+
+                # 2. Hard thread-explosion kill guard
+                if (
+                    self.config.kill_threads is not None
+                    and tree_threads is not None
+                    and tree_threads >= self.config.kill_threads
+                ):
+                    if threads_kill_since is None:
+                        threads_kill_since = now_ts
+                    if (now_ts - threads_kill_since) >= max(0.0, self.config.kill_sustain_seconds):
+                        detail = (
+                            f"target tree threads {tree_threads} >= kill threshold {self.config.kill_threads}"
+                        )
+                        if self._child is not None:
+                            return _kill_wrapped_for_resource(
+                                f"Terminated wrapped experiment due to thread explosion ({detail}).",
+                                sys_dict,
+                                now_ts,
+                            )
+                        ev = WatchEvent(
+                            event_type="threads_high",
+                            severity="error",
+                            terminal=False,
+                            reason=f"Critical thread count ({detail}); attach mode does not kill external PID.",
+                            system_readings=sys_dict,
+                        )
+                        dispatched, outcome = self._dispatch_event(
+                            ev, now_monotonic=now_ts, start_monotonic=start_monotonic
+                        )
+                        if self.config.stop_on_alert and (dispatched or outcome == "delivery_failed"):
+                            return True
+                else:
+                    threads_kill_since = None
+
+                # 3. Sustained CPU saturation (optional hard kill + warning)
+                if (
+                    self.config.max_cpu_percent is not None
+                    and cpu_pct is not None
+                    and cpu_pct >= self.config.max_cpu_percent
+                ):
+                    if cpu_high_since is None:
+                        cpu_high_since = now_ts
+                    cpu_dur_min = (now_ts - cpu_high_since) / 60.0
+                    if (
+                        self.config.kill_cpu_minutes is not None
+                        and cpu_dur_min >= self.config.kill_cpu_minutes
+                        and self._child is not None
+                    ):
+                        return _kill_wrapped_for_resource(
+                            (
+                                f"Terminated wrapped experiment: host CPU stayed >= "
+                                f"{self.config.max_cpu_percent:.1f}% for {cpu_dur_min:.1f} min "
+                                f"(kill limit {self.config.kill_cpu_minutes:.1f} min)."
+                            ),
+                            sys_dict,
+                            now_ts,
+                        )
+                    if cpu_dur_min >= max(0.0, self.config.cpu_high_minutes):
+                        ev = WatchEvent(
+                            event_type="cpu_high",
+                            severity="warning",
+                            terminal=False,
+                            reason=(
+                                f"Host CPU stayed >= {self.config.max_cpu_percent:.1f}% "
+                                f"(now {cpu_pct:.1f}%) for {cpu_dur_min:.1f} min."
+                            ),
+                            system_readings=sys_dict,
+                        )
+                        dispatched, outcome = self._dispatch_event(
+                            ev, now_monotonic=now_ts, start_monotonic=start_monotonic
+                        )
+                        if self.config.stop_on_alert and (dispatched or outcome == "delivery_failed"):
+                            return True
+                else:
+                    cpu_high_since = None
+
+                # 4. Soft RAM warning
+                ram_warn_hit = False
+                ram_warn_parts: list[str] = []
+                if (
+                    self.config.max_ram_percent is not None
+                    and used_pct is not None
+                    and used_pct >= self.config.max_ram_percent
+                ):
+                    ram_warn_hit = True
+                    ram_warn_parts.append(
+                        f"host RAM {used_pct:.1f}% >= {self.config.max_ram_percent:.1f}%"
+                    )
+                if (
+                    self.config.min_ram_avail_gib is not None
+                    and avail_gib is not None
+                    and avail_gib <= self.config.min_ram_avail_gib
+                ):
+                    ram_warn_hit = True
+                    ram_warn_parts.append(
+                        f"host RAM avail {avail_gib:.2f} GiB <= {self.config.min_ram_avail_gib:.2f} GiB"
+                    )
+                if ram_warn_hit:
+                    if ram_warn_since is None:
+                        ram_warn_since = now_ts
+                    if (now_ts - ram_warn_since) >= max(0.0, self.config.resource_sustain_seconds):
+                        ev = WatchEvent(
+                            event_type="memory_high",
+                            severity="warning",
+                            terminal=False,
+                            reason=f"Host memory warning ({'; '.join(ram_warn_parts)}).",
+                            system_readings=sys_dict,
+                        )
+                        dispatched, outcome = self._dispatch_event(
+                            ev, now_monotonic=now_ts, start_monotonic=start_monotonic
+                        )
+                        if self.config.stop_on_alert and (dispatched or outcome == "delivery_failed"):
+                            return True
+                else:
+                    ram_warn_since = None
+
+                # 5. Soft thread-count warning
+                if (
+                    self.config.max_threads is not None
+                    and tree_threads is not None
+                    and tree_threads >= self.config.max_threads
+                ):
+                    if threads_warn_since is None:
+                        threads_warn_since = now_ts
+                    if (now_ts - threads_warn_since) >= max(0.0, self.config.resource_sustain_seconds):
+                        ev = WatchEvent(
+                            event_type="threads_high",
+                            severity="warning",
+                            terminal=False,
+                            reason=(
+                                f"Target process tree threads {tree_threads} >= "
+                                f"warning threshold {self.config.max_threads}."
+                            ),
+                            system_readings=sys_dict,
+                        )
+                        dispatched, outcome = self._dispatch_event(
+                            ev, now_monotonic=now_ts, start_monotonic=start_monotonic
+                        )
+                        if self.config.stop_on_alert and (dispatched or outcome == "delivery_failed"):
+                            return True
+                else:
+                    threads_warn_since = None
+
+                return False
 
             while not self.stop_requested:
                 now = self.monotonic_fn()
@@ -400,11 +700,17 @@ class ExperimentWatchdog:
 
                         if rc != 0:
                             pat, line = final_hits[0] if final_hits else (None, None)
+                            reason_msg = f"Wrapped process exited with non-zero code {rc}."
+                            if int(rc) in (-9, 137) and self._target_systemd_unit and self.config.target_memory_max:
+                                reason_msg = (
+                                    f"Wrapped process exited with code {rc} "
+                                    f"(likely killed by kernel cgroup MemoryMax={self.config.target_memory_max} / OOM)."
+                                )
                             ev = WatchEvent(
                                 event_type="failed",
                                 severity="error",
                                 terminal=True,
-                                reason=f"Wrapped process exited with non-zero code {rc}.",
+                                reason=reason_msg,
                                 exit_code=int(rc),
                                 matched_files=tuple(err_matches),
                                 matched_pattern=pat,
@@ -633,7 +939,11 @@ class ExperimentWatchdog:
                         else:
                             gpu_idle_since = None
 
-                # Sleep in small chunks when poll_seconds is large so stop requests respond promptly
+                # 8. Host RAM / CPU / target-tree threads guard & telemetry
+                if _check_system_resources(now, persist_telemetry=True):
+                    return self._state
+
+                # Sleep in small chunks so stop requests and fast resource guards respond promptly
                 remaining_sleep = max(0.05, self.config.poll_seconds)
                 while remaining_sleep > 0 and not self.stop_requested:
                     step = min(remaining_sleep, 1.0)
@@ -641,6 +951,11 @@ class ExperimentWatchdog:
                     remaining_sleep -= step
                     if self._child is not None and self._child.poll() is not None:
                         break
+                    if has_res_guards:
+                        now_inner = self.monotonic_fn()
+                        if (now_inner - last_resource_check) >= resource_interval:
+                            if _check_system_resources(now_inner, persist_telemetry=False):
+                                return self._state
 
             # Distinguish explicit `t3-watchdog stop` from unexpected external SIGTERM/SIGINT
             intentional_stop = stop_marker.is_file()

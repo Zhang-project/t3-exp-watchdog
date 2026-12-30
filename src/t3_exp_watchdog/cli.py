@@ -91,6 +91,92 @@ def _add_watch_args(parser: argparse.ArgumentParser) -> None:
         help="要监控的 NVIDIA GPU 编号，逗号分隔，例如 '0,1'。",
     )
     parser.add_argument(
+        "--resource-poll-seconds",
+        type=float,
+        help="主机内存/CPU/线程守护的快速轮询间隔秒数（启用资源守护时默认 min(5, poll_seconds)）。",
+    )
+    parser.add_argument(
+        "--resource-sustain-seconds",
+        type=float,
+        help="内存/线程软告警需连续超阈值的秒数（默认：10）。",
+    )
+    parser.add_argument(
+        "--kill-sustain-seconds",
+        type=float,
+        help="内存/线程硬保护熔断需连续超阈值的秒数（默认：5）。",
+    )
+    parser.add_argument(
+        "--max-ram-percent",
+        type=float,
+        help="主机内存使用率告警阈值百分比（如 82），连续超限触发 memory_high。",
+    )
+    parser.add_argument(
+        "--min-ram-avail-gib",
+        type=float,
+        help="主机可用内存下限告警阈值（GiB，如 12），低于此值触发 memory_high。",
+    )
+    parser.add_argument(
+        "--kill-ram-percent",
+        type=float,
+        help="防暴死硬停机：主机内存使用率达到该百分比（如 88）时，提前终止被包装实验进程树并发 resource_guard_killed。",
+    )
+    parser.add_argument(
+        "--kill-min-ram-avail-gib",
+        type=float,
+        help="防暴死硬停机：主机可用内存跌至该值以下（GiB，如 8）时，提前终止被包装实验进程树并发 resource_guard_killed。",
+    )
+    parser.add_argument(
+        "--max-cpu-percent",
+        type=float,
+        help="主机 CPU 总占用率告警阈值百分比（如 92），配合 --cpu-high-minutes 使用。",
+    )
+    parser.add_argument(
+        "--cpu-high-minutes",
+        type=float,
+        help="主机 CPU 连续高于 --max-cpu-percent 多少分钟触发 cpu_high（默认：5）。",
+    )
+    parser.add_argument(
+        "--kill-cpu-minutes",
+        type=float,
+        help="可选：主机 CPU 连续超阈值多少分钟后自动终止被包装实验进程树。",
+    )
+    parser.add_argument(
+        "--max-threads",
+        type=int,
+        help="实验进程树总线程数告警阈值（如 192），防止占满线程。",
+    )
+    parser.add_argument(
+        "--kill-threads",
+        type=int,
+        help="防占满线程硬停机：实验进程树总线程数达到该上限（如 320）时自动终止被包装实验并上报。",
+    )
+    parser.add_argument(
+        "--thread-limit",
+        type=int,
+        help="自动为被包装实验注入 OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS 线程上限（防止 BLAS/PyTorch 爆线程）。",
+    )
+    parser.add_argument(
+        "--target-memory-high",
+        help="Linux cgroup v2 软内存上限（仅作用于实验独立子 scope，如 '44G'，不影响系统和看门狗）。",
+    )
+    parser.add_argument(
+        "--target-memory-max",
+        help="Linux cgroup v2 硬内存上限（仅作用于实验独立子 scope，如 '50G'，超限只杀实验、绝不拖死整机）。",
+    )
+    parser.add_argument(
+        "--target-memory-swap-max",
+        help="Linux cgroup v2 Swap 上限（如 '2G'，防 Swap 抖动假死）。",
+    )
+    parser.add_argument(
+        "--target-cpu-quota",
+        help="Linux cgroup v2 CPU 配额（如 16 核机器填 '1400%%' 永久预留 2 核给系统/远程桌面/T3）。",
+    )
+    parser.add_argument(
+        "--target-tasks-max",
+        type=int,
+        help="Linux cgroup v2 最大任务/线程数硬顶（如 256，从内核层防止占满线程）。",
+    )
+    parser.add_argument(
         "--error-pattern",
         action="append",
         default=[],
@@ -187,6 +273,44 @@ def _build_watch_config(args: argparse.Namespace) -> WatchConfig:
         cfg.gpu_util_threshold = args.gpu_util_threshold
     if args.gpu_indices:
         cfg.gpu_indices = [int(x.strip()) for x in args.gpu_indices.split(",") if x.strip()]
+    if args.resource_poll_seconds is not None:
+        cfg.resource_poll_seconds = None if args.resource_poll_seconds <= 0 else args.resource_poll_seconds
+    if args.resource_sustain_seconds is not None:
+        cfg.resource_sustain_seconds = args.resource_sustain_seconds
+    if args.kill_sustain_seconds is not None:
+        cfg.kill_sustain_seconds = args.kill_sustain_seconds
+    if args.max_ram_percent is not None:
+        cfg.max_ram_percent = None if args.max_ram_percent <= 0 else args.max_ram_percent
+    if args.min_ram_avail_gib is not None:
+        cfg.min_ram_avail_gib = None if args.min_ram_avail_gib <= 0 else args.min_ram_avail_gib
+    if args.kill_ram_percent is not None:
+        cfg.kill_ram_percent = None if args.kill_ram_percent <= 0 else args.kill_ram_percent
+    if args.kill_min_ram_avail_gib is not None:
+        cfg.kill_min_ram_avail_gib = (
+            None if args.kill_min_ram_avail_gib <= 0 else args.kill_min_ram_avail_gib
+        )
+    if args.max_cpu_percent is not None:
+        cfg.max_cpu_percent = None if args.max_cpu_percent <= 0 else args.max_cpu_percent
+    if args.cpu_high_minutes is not None:
+        cfg.cpu_high_minutes = args.cpu_high_minutes
+    if args.kill_cpu_minutes is not None:
+        cfg.kill_cpu_minutes = None if args.kill_cpu_minutes <= 0 else args.kill_cpu_minutes
+    if args.max_threads is not None:
+        cfg.max_threads = None if args.max_threads <= 0 else args.max_threads
+    if args.kill_threads is not None:
+        cfg.kill_threads = None if args.kill_threads <= 0 else args.kill_threads
+    if args.thread_limit is not None:
+        cfg.thread_limit = None if args.thread_limit <= 0 else args.thread_limit
+    if args.target_memory_high:
+        cfg.target_memory_high = args.target_memory_high
+    if args.target_memory_max:
+        cfg.target_memory_max = args.target_memory_max
+    if args.target_memory_swap_max:
+        cfg.target_memory_swap_max = args.target_memory_swap_max
+    if args.target_cpu_quota:
+        cfg.target_cpu_quota = args.target_cpu_quota
+    if args.target_tasks_max is not None:
+        cfg.target_tasks_max = None if args.target_tasks_max <= 0 else args.target_tasks_max
     if args.no_default_error_patterns:
         cfg.disable_default_error_patterns = True
         cfg.error_patterns = []
@@ -532,13 +656,14 @@ def _cmd_print_t3_task(_args: argparse.Namespace) -> int:
             "- 触发原因 (reason)：{{body.reason}}\n"
             "- 状态文件 (state_file)：{{body.state_file}}\n"
             "- 日志路径 (log_path)：{{body.log_path}}\n"
-            "- 命中文件 (matched_files)：{{body.matched_files}}\n\n"
+            "- 命中文件 (matched_files)：{{body.matched_files}}\n"
+            "- 系统资源 (system_readings)：{{body.system_readings}}\n\n"
             "最近脱敏日志片段：\n"
             "```\n{{body.log_tail}}\n```\n\n"
             "请按以下顺序处理：\n"
             "1. 先独立核查工作区中的 state_file、进程存活状态及真实日志/回执文件，确认现场情况。\n"
             "2. 若为 completed（正常完工）：执行最终验收与汇总，并给出简洁清晰的结题报告。\n"
-            "3. 若为 failed / error_file / stalled / gpu_idle / exited_unexpectedly / watchdog_terminated（异常、卡死或被系统提前回收）：先查明根因，禁止盲目重启；仅在确认修复安全且符合实验合同时用新 run_id 重新交由盯梢器续跑，否则清楚汇报阻塞原因并停机。"
+            "3. 若为 failed / error_file / stalled / gpu_idle / memory_high / cpu_high / threads_high / resource_guard_killed / exited_unexpectedly / watchdog_terminated（异常、卡死、资源越界或被保护熔断）：先查明根因，禁止盲目重启；仅在确认修复安全且符合实验合同时用新 run_id 重新交由盯梢器续跑，否则清楚汇报阻塞原因并停机。"
         ),
     }
     print(json.dumps(template, indent=2, ensure_ascii=False))

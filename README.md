@@ -25,6 +25,7 @@ AI 执行器用 `t3-watchdog start ...` 启动实验
   • 进程监测：包装模式捕获真实退出码；挂载模式带 PID 复用防护，跨平台支持 Windows/Linux
   • 假死监测：盯日志和输出目录更新，超过阈值无变化自动抓死锁/卡死
   • 报错扫描：增量扫描新增日志（OOM / Traceback / RuntimeError / NaN / 自定义正则），不爆内存
+  • 资源防暴死（v0.3.0）：5 秒级监控主机内存/CPU/实验进程树线程数，超限提前熔断仅杀实验树；自动限制 OMP/BLAS/MKL 线程数；Linux 下支持独立子 cgroup v2 硬围栏（MemoryHigh/MemoryMax/CPUQuota/TasksMax）
   • 回执文件：支持停机回执 / 完工标记文件（支持通配符）
   • 可选显卡监测：调用 nvidia-smi 抓 GPU 长时间 0% 空转
                 │
@@ -159,6 +160,14 @@ t3-watchdog stop exp-seed42
 | `--stall-minutes` | `30` | 日志/目录超过多少分钟无变化判定为卡死（设 `0` 关闭） |
 | `--stall-grace-minutes` | `10` | 启动宽限期（分钟），避免数据加载/编译阶段误报卡死或显卡空转 |
 | `--gpu-idle-minutes` | 关闭 | 可选：所有被监控 GPU 连续空转多少分钟触发 `gpu_idle`（纯 CPU 阶段请勿开启） |
+| `--resource-poll-seconds` | `5`（启用时） | 主机内存 / CPU / 线程守护的快速轮询间隔（秒） |
+| `--max-ram-percent` / `--min-ram-avail-gib` | 关闭 | 主机内存使用率上限 / 可用内存下限告警（触发 `memory_high`） |
+| `--kill-ram-percent` / `--kill-min-ram-avail-gib` | 关闭 | **防暴死硬熔断**：内存越界持续 `--kill-sustain-seconds`（默认 5 秒）后提前终止被包装实验树并上报 `resource_guard_killed` |
+| `--max-cpu-percent` / `--cpu-high-minutes` | 关闭 / `5` | 主机 CPU 持续高占用告警（触发 `cpu_high`），可选配 `--kill-cpu-minutes` 熔断 |
+| `--max-threads` / `--kill-threads` | 关闭 | 实验进程树总线程数告警 / 熔断（防爆线程，触发 `threads_high` / `resource_guard_killed`） |
+| `--thread-limit` | 关闭 | 自动为被包装实验注入 `OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS` 线程上限 |
+| `--target-memory-high` / `--target-memory-max` / `--target-memory-swap-max` | 关闭 | **Linux 内核级 cgroup v2 内存硬围栏**（作用于独立实验子 scope，超限只杀实验、绝不拖死整机和看门狗） |
+| `--target-cpu-quota` / `--target-tasks-max` | 关闭 | **Linux 内核级 CPU 配额与最大任务/线程数硬顶**（如 `1400%` 预留系统核、`256` 防占满线程） |
 | `--max-wakes` | `3` | **熔断上限**：单次实验最多允许唤醒 AI 的次数 |
 | `--cooldown-seconds` | `1800` | 同类非终态告警（卡死/日志报错/GPU 空转）的冷却间隔（秒） |
 | `--isolation` | `auto` | 后台隔离策略：`auto`（Linux 优先用独立 `systemd-run --user --scope` 脱离会话 cgroup，不可用时回退 `setsid`）、`systemd`（强制要求）、`none`（仅 `setsid`） |
