@@ -179,7 +179,9 @@ t3-watchdog stop exp-seed42
 ## 配套 Agent Skill（给 AI 执行器直接用）
 
 仓库自带开箱即用的智能体技能文档：[`skills/t3-exp-watchdog/SKILL.md`](skills/t3-exp-watchdog/SKILL.md)。
-把 `skills/t3-exp-watchdog` 复制或软链到 Codex / Claude / T3 的技能目录后，远程执行器每次跑长实验都会自动遵守 **「套壳启动 → 核验回执 → 立刻下班待机」** 规矩，不再原地空等烧额度。
+把 `skills/t3-exp-watchdog` 复制或软链到 Codex / Claude / T3 的技能目录后，远程执行器每次跑长实验都会自动遵守：
+- **启动前算力与显存自检**：多卡默认分片并行、大矩阵/探针优先在 GPU 计算（GPU-First，防拖垮主机内存）、默认逐层/流式算完即 `del` + `empty_cache()`（非明确需求绝不默认同时囤积多层激活爆显存），以及最重路径峰值显存冒烟；
+- **「套壳启动 → 核验回执 → 立刻下班待机」** 规矩，不再原地空等烧额度。
 
 ---
 
