@@ -662,8 +662,9 @@ def _cmd_print_t3_task(_args: argparse.Namespace) -> int:
             "```\n{{body.log_tail}}\n```\n\n"
             "请按以下顺序处理：\n"
             "1. 先独立核查工作区中的 state_file、进程存活状态及真实日志/回执文件，确认现场情况。\n"
-            "2. 若为 completed（正常完工）：执行最终验收与汇总，并给出简洁清晰的结题报告。\n"
-            "3. 若为 failed / error_file / stalled / gpu_idle / memory_high / cpu_high / threads_high / resource_guard_killed / exited_unexpectedly / watchdog_terminated（异常、卡死、资源越界或被保护熔断）：先查明根因，禁止盲目重启；仅在确认修复安全且符合实验合同时用新 run_id 重新交由盯梢器续跑，否则清楚汇报阻塞原因并停机。"
+            "2. 若为 completed（正常完工）：执行最终验收与汇总，并给出简洁清晰的结题报告；验收 GPU 残留时只核查本实验进程树，严禁误杀无关远程桌面/系统进程。\n"
+            "3. 若为 failed / error_file / stalled / gpu_idle / memory_high / cpu_high / threads_high / resource_guard_killed / exited_unexpectedly / watchdog_terminated（异常、卡死、资源越界或被保护熔断）：先查明根因，禁止盲目重启；仅在确认修复安全且符合实验合同时用新 run_id 重新交由盯梢器续跑。\n"
+            "4. 【停机必报】除明确过期/重复事件或已核验新 run_id 正在看守运行外，只要实验最终处于停止、失败、熔断或等待新授权状态，结束本回合前必须清楚汇报根因、资源读数与所需授权，绝不静默退出。"
         ),
     }
     print(json.dumps(template, indent=2, ensure_ascii=False))
