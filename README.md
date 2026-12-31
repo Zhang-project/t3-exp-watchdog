@@ -1,5 +1,7 @@
 # t3-exp-watchdog
 
+**当前版本：`v0.3.1`**（完整版本记录见 [`CHANGELOG.md`](CHANGELOG.md)）
+
 **零 Token 消耗、跨平台（Windows / Linux / macOS）的本地实验盯梢器：只在实验崩溃、卡死或完工时，通过 T3 Code 官方 Webhook 自动唤醒远程 AI 执行器。**
 
 ![t3-watchdog 工作原理](docs/architecture.png)
